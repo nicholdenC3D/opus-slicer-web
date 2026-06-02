@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OPUS Slicer — STL Preview & Tester</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#262b36; --txt:#e6e9ef; --mut:#9aa3b2; --acc:#4da3ff; }
+  * { box-sizing: border-box; }
+  html,body { margin:0; height:100%; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--txt); }
+  #app { display:grid; grid-template-columns: 320px 1fr; height:100vh; }
+  #panel { background:var(--panel); border-right:1px solid var(--line); padding:16px; overflow-y:auto; }
+  #panel h1 { font-size:15px; margin:0 0 4px; }
+  #panel .sub { color:var(--mut); font-size:12px; margin:0 0 16px; }
+  .group { border-top:1px solid var(--line); padding:14px 0; }
+  .group:first-of-type { border-top:none; }
+  label { display:block; font-size:12px; color:var(--mut); margin:10px 0 4px; }
+  input[type=number] { width:100%; background:#0d0f14; border:1px solid var(--line); color:var(--txt); padding:7px 8px; border-radius:6px; font-size:13px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  .row label { margin:0; }
+  button { width:100%; background:var(--acc); color:#06223f; border:none; padding:9px; border-radius:6px; font-weight:600; font-size:13px; cursor:pointer; margin-top:10px; }
+  button.secondary { background:#222836; color:var(--txt); border:1px solid var(--line); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .drop { border:1.5px dashed var(--line); border-radius:8px; padding:18px; text-align:center; color:var(--mut); font-size:13px; cursor:pointer; }
+  .drop.hover { border-color:var(--acc); color:var(--txt); }
+  .stat { display:flex; justify-content:space-between; font-size:12px; padding:2px 0; }
+  .stat span:last-child { color:var(--acc); font-variant-numeric:tabular-nums; }
+  #view { position:relative; }
+  #c { width:100%; height:100%; display:block; }
+  #overlay { position:absolute; left:14px; bottom:14px; right:14px; display:flex; gap:10px; align-items:center; background:rgba(15,17,21,.7); backdrop-filter:blur(6px); border:1px solid var(--line); border-radius:8px; padding:8px 12px; }
+  #overlay input[type=range] { flex:1; }
+  #overlay .lbl { font-size:12px; color:var(--mut); white-space:nowrap; }
+  #gcode { width:100%; height:160px; background:#0d0f14; border:1px solid var(--line); color:#bfe0ff; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11px; border-radius:6px; padding:8px; margin-top:8px; white-space:pre; overflow:auto; }
+  .toggle { display:flex; align-items:center; gap:8px; margin-top:10px; font-size:13px; }
+  .err { color:#ff7a7a; font-size:12px; margin-top:8px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="panel">
+    <h1>OPUS Slicer · STL Tester</h1>
+    <p class="sub">Load an STL, slice in-browser, preview contours, export <code>.mpf</code>.</p>
+
+    <div class="group">
+      <div id="drop" class="drop">Drop an .stl here<br>or click to choose</div>
+      <input id="file" type="file" accept=".stl" hidden />
+      <button id="sample" class="secondary">Load bundled sample</button>
+      <div id="err" class="err"></div>
+    </div>
+
+    <div class="group">
+      <label>Layer height (mm)</label>
+      <input id="lh" type="number" value="20" min="0.1" step="0.1" />
+      <label>Feedrate (F)</label>
+      <input id="fr" type="number" value="6000" min="1" step="100" />
+      <label>Z-hop / travel clearance (mm)</label>
+      <input id="hop" type="number" value="40" min="0" step="1" />
+      <div class="toggle"><input id="caxis" type="checkbox" /><label for="caxis" style="margin:0">Emit C-axis (rotation)</label></div>
+      <button id="slice">Slice</button>
+    </div>
+
+    <div class="group">
+      <div class="stat"><span>Triangles</span><span id="s-tri">—</span></div>
+      <div class="stat"><span>Bounds Z</span><span id="s-z">—</span></div>
+      <div class="stat"><span>Layers</span><span id="s-layers">—</span></div>
+      <div class="stat"><span>Contours</span><span id="s-contours">—</span></div>
+      <div class="stat"><span>G-code lines</span><span id="s-lines">—</span></div>
+    </div>
+
+    <div class="group">
+      <button id="download" class="secondary" disabled>Download .mpf</button>
+      <div id="gcode">; slice to preview G-code…</div>
+    </div>
+  </aside>
+
+  <section id="view">
+    <canvas id="c"></canvas>
+    <div id="overlay">
+      <span class="lbl">Show up to layer</span>
+      <input id="layer" type="range" min="0" max="0" value="0" disabled />
+      <span class="lbl" id="layer-lbl">—</span>
+    </div>
+  </section>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+}}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+
+// ---------- three.js scene ----------
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias:true });
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0f1115);
+const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 100000);
+camera.position.set(300, -400, 400);
+camera.up.set(0,0,1);
+const controls = new OrbitControls(camera, canvas);
+scene.add(new THREE.AmbientLight(0xffffff, 0.6));
+const dir = new THREE.DirectionalLight(0xffffff, 0.8); dir.position.set(1,-1,1); scene.add(dir);
+const grid = new THREE.GridHelper(2000, 20, 0x303642, 0x1d222c); grid.rotation.x = Math.PI/2; scene.add(grid);
+
+let meshObj = null, pathGroup = new THREE.Group(); scene.add(pathGroup);
+let sliced = null; // { layers:[{z,contours:[[ [x,y],...] ]}], ... }
+
+function resize() {
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (canvas.width !== w || canvas.height !== h) { renderer.setSize(w,h,false); camera.aspect = w/h; camera.updateProjectionMatrix(); }
+}
+function animate() { resize(); controls.update(); renderer.render(scene, camera); requestAnimationFrame(animate); }
+animate();
+
+function frameObject(geom) {
+  geom.computeBoundingBox(); geom.computeBoundingSphere();
+  const s = geom.boundingSphere; controls.target.copy(s.center);
+  const d = s.radius * 2.6;
+  camera.position.set(s.center.x + d, s.center.y - d, s.center.z + d*0.8);
+  camera.near = s.radius/100; camera.far = s.radius*100; camera.updateProjectionMatrix();
+}
+
+// ---------- STL load ----------
+const loader = new STLLoader();
+const errEl = document.getElementById('err');
+function setErr(m){ errEl.textContent = m || ''; }
+
+function loadGeometry(geom) {
+  setErr('');
+  if (meshObj) { scene.remove(meshObj); meshObj.geometry.dispose(); }
+  geom.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ color:0x6b7689, metalness:0.1, roughness:0.85, transparent:true, opacity:0.35, side:THREE.DoubleSide });
+  meshObj = new THREE.Mesh(geom, mat); scene.add(meshObj);
+  frameObject(geom);
+  clearPaths();
+  document.getElementById('s-tri').textContent = (geom.attributes.position.count/3).toLocaleString();
+  const bb = geom.boundingBox;
+  document.getElementById('s-z').textContent = `${bb.min.z.toFixed(1)} … ${bb.max.z.toFixed(1)}`;
+  document.getElementById('s-layers').textContent = '—';
+  document.getElementById('s-contours').textContent = '—';
+  document.getElementById('s-lines').textContent = '—';
+  window._geom = geom;
+}
+function loadFromArrayBuffer(buf) {
+  try { loadGeometry(loader.parse(buf)); }
+  catch (e) { setErr('Could not parse STL: ' + e.message); }
+}
+
+const fileInput = document.getElementById('file');
+const drop = document.getElementById('drop');
+drop.addEventListener('click', ()=> fileInput.click());
+fileInput.addEventListener('change', e => { const f = e.target.files[0]; if (f) f.arrayBuffer().then(loadFromArrayBuffer); });
+['dragover','dragenter'].forEach(ev => drop.addEventListener(ev, e=>{ e.preventDefault(); drop.classList.add('hover'); }));
+['dragleave','drop'].forEach(ev => drop.addEventListener(ev, e=>{ e.preventDefault(); drop.classList.remove('hover'); }));
+drop.addEventListener('drop', e => { const f = e.dataTransfer.files[0]; if (f) f.arrayBuffer().then(loadFromArrayBuffer); });
+document.getElementById('sample').addEventListener('click', ()=>{
+  setErr('Loading sample…');
+  fetch('sample.stl').then(r=>{ if(!r.ok) throw new Error('sample.stl not found (serve this folder over http)'); return r.arrayBuffer(); })
+    .then(loadFromArrayBuffer).catch(e=>setErr(e.message));
+});
+
+// ---------- in-browser slicer ----------
+function sliceGeometry(geom, layerHeight) {
+  const pos = geom.attributes.position;
+  const bb = geom.boundingBox;
+  const minZ = bb.min.z, maxZ = bb.max.z;
+  const layers = [];
+  for (let z = minZ + layerHeight/2; z < maxZ; z += layerHeight) {
+    const segs = [];
+    for (let i = 0; i < pos.count; i += 3) {
+      const ax=pos.getX(i), ay=pos.getY(i), az=pos.getZ(i);
+      const bx=pos.getX(i+1), by=pos.getY(i+1), bz=pos.getZ(i+1);
+      const cx=pos.getX(i+2), cy=pos.getY(i+2), cz=pos.getZ(i+2);
+      const pts = triPlane([ax,ay,az],[bx,by,bz],[cx,cy,cz], z);
+      if (pts.length === 2) segs.push(pts);
+    }
+    const contours = chain(segs);
+    if (contours.length) layers.push({ z, contours });
+  }
+  return layers;
+}
+function triPlane(a,b,c,z) {
+  const v=[a,b,c], out=[];
+  for (let i=0;i<3;i++){
+    const p=v[i], q=v[(i+1)%3];
+    const dp=p[2]-z, dq=q[2]-z;
+    if ((dp<0&&dq>=0)||(dq<0&&dp>=0)){
+      const t=dp/(dp-dq);
+      out.push([p[0]+(q[0]-p[0])*t, p[1]+(q[1]-p[1])*t]);
+    }
+  }
+  return out;
+}
+function chain(segs, eps=1e-3) {
+  // greedy: connect segment endpoints into polylines
+  const used = new Array(segs.length).fill(false);
+  const key = p => `${Math.round(p[0]/eps)},${Math.round(p[1]/eps)}`;
+  const polys = [];
+  for (let i=0;i<segs.length;i++){
+    if (used[i]) continue; used[i]=true;
+    const poly = [segs[i][0], segs[i][1]];
+    let extended = true;
+    while (extended) {
+      extended = false;
+      const tail = poly[poly.length-1];
+      for (let j=0;j<segs.length;j++){
+        if (used[j]) continue;
+        const [s,e]=segs[j];
+        if (near(tail,s,eps)) { poly.push(e); used[j]=true; extended=true; break; }
+        if (near(tail,e,eps)) { poly.push(s); used[j]=true; extended=true; break; }
+      }
+    }
+    if (poly.length>=2) polys.push(poly);
+  }
+  return polys;
+}
+function near(a,b,eps){ return Math.abs(a[0]-b[0])<eps && Math.abs(a[1]-b[1])<eps; }
+
+// ---------- g-code (matches gcode_writer.py) ----------
+function fmt(v){ v=Math.round(v*100)/100; return Number.isInteger(v)?String(v):String(v).replace(/0+$/,'').replace(/\.$/,''); }
+function angle(p1,p2){ let a=Math.atan2(p2[1]-p1[1], p2[0]-p1[0])*180/Math.PI; return ((a%360)+360)%360; }
+function buildGcode(layers, {feedrate=6000, zHop=40, includeC=false, name='OPUS'}={}) {
+  let n=1000; const step=10; const L=[];
+  const mv=(x,y,z,c)=>{ let s=`N${n} G1 F${feedrate} X${fmt(x)} Y${fmt(y)} Z${fmt(z)}`; if(c!=null) s+=` C${fmt(c)}`; n+=step; return s; };
+  L.push('; ----------------------------------------------------------------------');
+  L.push('; OPUS Slicer - Contour3D');
+  L.push('; ----------------------------------------------------------------------','','; SETTINGS','','','G90 ; Set absolute','',`;${name}`,';----------------------------------------------------------------------','');
+  const contours=[]; for(const ly of layers) for(const c of ly.contours) contours.push({z:ly.z, poly:c});
+  let last=null;
+  contours.forEach((ct,idx)=>{
+    const poly=ct.poly, z=ct.z;
+    if (idx>0 && last){
+      const hopZ=contours[idx-1].z + zHop;
+      L.push('G4 S0','M106 P2 B0 ;Pump OFF','M106 P0 S1 ;Valve CLOSE');
+      L.push(mv(last[0],last[1],hopZ));
+      L.push(mv(poly[0][0],poly[0][1],hopZ));
+      L.push('M106 P0 S0 ;Valve OPEN','M106 P2 B1 ;Pump ON');
+      L.push(mv(poly[0][0],poly[0][1],z));
+      L.push('G4 S1');
+    }
+    for (let i=0;i<poly.length;i++){
+      let c=null;
+      if (includeC) c = i<poly.length-1 ? (angle(poly[i],poly[i+1])+90)%360 : (poly.length>1?(angle(poly[poly.length-2],poly[poly.length-1])+90)%360:0);
+      L.push(mv(poly[i][0],poly[i][1],z,c));
+      last=poly[i];
+    }
+  });
+  if (last){ const fz=contours[contours.length-1].z+zHop; L.push('G4 S0', mv(last[0],last[1],fz)); }
+  L.push('M05');
+  return L;
+}
+
+// ---------- path preview ----------
+function clearPaths(){ pathGroup.clear(); document.getElementById('layer').disabled=true; }
+function renderPaths(layers, upTo){
+  pathGroup.clear();
+  const lineMat = new THREE.LineBasicMaterial({ color:0x4da3ff });
+  const dimMat  = new THREE.LineBasicMaterial({ color:0x2a3340 });
+  for (let li=0; li<layers.length; li++){
+    if (li>upTo) break;
+    const mat = li===upTo ? lineMat : dimMat;
+    for (const poly of layers[li].contours){
+      const pts = poly.map(p=> new THREE.Vector3(p[0], p[1], layers[li].z));
+      pathGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat));
+    }
+  }
+}
+
+// ---------- wire up slice button ----------
+const layerSlider = document.getElementById('layer');
+const layerLbl = document.getElementById('layer-lbl');
+document.getElementById('slice').addEventListener('click', ()=>{
+  const geom = window._geom; if (!geom){ setErr('Load an STL first.'); return; }
+  const lh=+document.getElementById('lh').value, fr=+document.getElementById('fr').value, hop=+document.getElementById('hop').value;
+  const includeC=document.getElementById('caxis').checked;
+  const layers = sliceGeometry(geom, lh);
+  if (!layers.length){ setErr('No layers produced — check layer height vs model size.'); return; }
+  setErr('');
+  sliced = layers;
+  const nContours = layers.reduce((s,l)=>s+l.contours.length,0);
+  const lines = buildGcode(layers, {feedrate:fr, zHop:hop, includeC});
+  document.getElementById('s-layers').textContent = layers.length;
+  document.getElementById('s-contours').textContent = nContours;
+  document.getElementById('s-lines').textContent = lines.length.toLocaleString();
+  document.getElementById('gcode').textContent = lines.slice(0,400).join('\n') + (lines.length>400?`\n… (+${lines.length-400} more)`:'');
+  window._gcode = lines.join('\n');
+  const dl = document.getElementById('download'); dl.disabled=false;
+  dl.onclick = ()=>{ const b=new Blob([window._gcode],{type:'text/plain'}); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='output.mpf'; a.click(); };
+  layerSlider.max = layers.length-1; layerSlider.value = layers.length-1; layerSlider.disabled=false;
+  const upd = ()=>{ renderPaths(layers, +layerSlider.value); layerLbl.textContent = `${+layerSlider.value+1}/${layers.length} (Z${fmt(layers[+layerSlider.value].z)})`; };
+  layerSlider.oninput = upd; upd();
+});
+</script>
+</body>
+</html>
